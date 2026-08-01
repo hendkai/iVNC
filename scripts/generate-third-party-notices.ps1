@@ -3,6 +3,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Get-OrdinalSortKey([string]$Value) {
+    [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($Value)).Replace('-', '')
+}
+
 $repository = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $repository 'Cargo.toml'
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
@@ -15,7 +20,7 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputPath)) {
 $metadata = cargo metadata --locked --manifest-path $manifest --format-version 1 | ConvertFrom-Json
 $packages = $metadata.packages |
     Where-Object { $null -ne $_.source } |
-    Sort-Object name, version
+    Sort-Object { Get-OrdinalSortKey "$($_.name)`0$($_.version)" }
 
 $builder = [System.Text.StringBuilder]::new()
 [void]$builder.AppendLine('# iVNC third-party notices')
@@ -48,9 +53,13 @@ foreach ($package in $packages) {
     }
     $licensePaths += Get-ChildItem -LiteralPath $manifestDirectory -File -Recurse |
         Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICE|OFL)([-._].*)?$' } |
-        Sort-Object Name |
         Select-Object -ExpandProperty FullName
-    $licensePaths = $licensePaths | Sort-Object -Unique
+    $seenLicensePaths = [Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::OrdinalIgnoreCase
+    )
+    $licensePaths = @($licensePaths |
+        Sort-Object { Get-OrdinalSortKey $_.Replace('\', '/').ToLowerInvariant() } |
+        Where-Object { $seenLicensePaths.Add($_.Replace('\', '/')) })
     if ($licensePaths.Count -eq 0) {
         [void]$builder.AppendLine('The published crate archive contains no separate license file; the declared license expression and source URL above apply.')
         [void]$builder.AppendLine()
