@@ -72,13 +72,14 @@ jobs:
         run: |
           archive="$(find dist -maxdepth 1 -name 'ivnc-*-linux-*.tar.gz' -print -quit)"
           test -n "$archive"
-          tar -tzf "$archive" | grep -q '/ivnc$'
-          tar -tzf "$archive" | grep -q '/install.sh$'
-          tar -tzf "$archive" | grep -q '/uninstall.sh$'
-          tar -tzf "$archive" | grep -q '/THIRD_PARTY_NOTICES.md$'
-          tar -tzf "$archive" | grep -q '/RELEASE_CHECKLIST.md$'
-          tar -tzf "$archive" | grep -q '/COMPLIANCE.md$'
-          tar -tzf "$archive" | grep -q '/SECURITY.md$'
+          contents="$(tar -tzf "$archive")"
+          grep -q '/ivnc$' <<<"$contents"
+          grep -q '/install.sh$' <<<"$contents"
+          grep -q '/uninstall.sh$' <<<"$contents"
+          grep -q '/THIRD_PARTY_NOTICES.md$' <<<"$contents"
+          grep -q '/RELEASE_CHECKLIST.md$' <<<"$contents"
+          grep -q '/COMPLIANCE.md$' <<<"$contents"
+          grep -q '/SECURITY.md$' <<<"$contents"
       - name: Verify macOS bundle
         if: runner.os == 'macOS'
         shell: bash
