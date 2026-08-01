@@ -92,7 +92,7 @@ jobs:
           test -f "$app/Contents/Resources/COMPLIANCE.md"
           test -f "$app/Contents/Resources/SECURITY.md"
       - name: Upload runnable package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ivnc-${{ matrix.package }}
           path: |
