@@ -1,0 +1,9 @@
+.DS_Store
+DerivedData/
+build/
+target/
+dist/
+assets/ivnc-windows-extracted.png
+assets/ivnc-icon-chroma.png
+*.xcuserstate
+xcuserdata/

@@ -1,0 +1,127 @@
+name: cross-platform release
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: Windows-x64
+          - os: ubuntu-latest
+            package: Linux-x64
+          - os: macos-15
+            package: macOS-arm64
+          - os: macos-15-intel
+            package: macOS-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
+      - run: cargo fmt --all -- --check
+      - run: cargo check --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked
+      - name: Measure 4K raw-frame pipeline
+        run: cargo test --release --locked benchmark_4k_raw_pipeline -- --ignored --nocapture
+      - name: Verify third-party notices are current
+        shell: pwsh
+        run: |
+          ./scripts/generate-third-party-notices.ps1
+          git diff --exit-code -- THIRD_PARTY_NOTICES.md
+      - name: Validate Unix package scripts
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh -n scripts/package-unix.sh packaging/linux/install.sh packaging/linux/uninstall.sh
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Verify Windows executable resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $exe = (Resolve-Path 'target/release/ivnc.exe').Path
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+          if ($null -eq $icon) { throw 'Release executable has no embedded icon' }
+          $icon.Dispose()
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ($info.ProductName -ne 'iVNC') { throw "Unexpected product name: $($info.ProductName)" }
+          if ($info.OriginalFilename -ne 'ivnc.exe') { throw "Unexpected original filename: $($info.OriginalFilename)" }
+      - name: Package Linux or macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/package-unix.sh
+      - name: Verify Linux package contents
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          archive="$(find dist -maxdepth 1 -name 'ivnc-*-linux-*.tar.gz' -print -quit)"
+          test -n "$archive"
+          tar -tzf "$archive" | grep -q '/ivnc$'
+          tar -tzf "$archive" | grep -q '/install.sh$'
+          tar -tzf "$archive" | grep -q '/uninstall.sh$'
+          tar -tzf "$archive" | grep -q '/THIRD_PARTY_NOTICES.md$'
+          tar -tzf "$archive" | grep -q '/RELEASE_CHECKLIST.md$'
+          tar -tzf "$archive" | grep -q '/COMPLIANCE.md$'
+          tar -tzf "$archive" | grep -q '/SECURITY.md$'
+      - name: Verify macOS bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="$(find dist -type d -name 'iVNC.app' -print -quit)"
+          test -n "$app"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --deep --strict "$app"
+          test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          test -f "$app/Contents/Resources/RELEASE_CHECKLIST.md"
+          test -f "$app/Contents/Resources/COMPLIANCE.md"
+          test -f "$app/Contents/Resources/SECURITY.md"
+      - name: Upload runnable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ivnc-${{ matrix.package }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: rust
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify tag matches Cargo package version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+      - name: Create checksums
+        shell: bash
+        run: cd release-assets && sha256sum ./* > SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" release-assets/* --verify-tag --generate-notes --title "iVNC ${GITHUB_REF_NAME}"

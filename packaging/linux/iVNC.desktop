@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=iVNC
+Comment=High-performance viewer for Apple Screen Sharing
+Exec=ivnc
+Icon=ivnc
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=VNC;Mac;Remote Desktop;Screen Sharing;
