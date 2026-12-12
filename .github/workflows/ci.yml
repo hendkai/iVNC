@@ -45,7 +45,10 @@ jobs:
       - name: Validate Unix package scripts
         if: runner.os != 'Windows'
         shell: bash
-        run: sh -n scripts/package-unix.sh packaging/linux/install.sh packaging/linux/uninstall.sh
+        run: |
+          bash -n scripts/package-unix.sh
+          sh -n packaging/linux/install.sh
+          sh -n packaging/linux/uninstall.sh
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

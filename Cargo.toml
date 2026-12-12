@@ -1,7 +1,8 @@
 [package]
 name = "ivnc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
+rust-version = "1.92"
 description = "High-performance cross-platform VNC viewer for Apple's built-in Screen Sharing"
 license-file = "LICENSE.md"
 repository = "https://github.com/hendkai/iVNC"

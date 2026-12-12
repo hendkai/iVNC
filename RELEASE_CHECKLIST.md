@@ -54,6 +54,10 @@ notes. Exercise at least one Apple Silicon Mac and, when supported, one Intel Ma
 ## Publication
 
 - [ ] Create and push the repository only after all required checks above pass.
+- [ ] Before tagging: the four-target CI matrix and the separate `security` workflow
+  (`cargo audit --deny warnings`) are both green for the exact commit to be tagged;
+  the release job itself does not wait for the security workflow.
+- [ ] An independent review of that exact commit is complete and its findings are resolved.
 - [ ] Push the signed-off version tag and let CI create all four artifacts and SHA-256 sums.
 - [ ] Verify the GitHub Release downloads, checksums and generated notes before announcing it.
 - [ ] For a production macOS release, sign with Developer ID and notarize; ad-hoc

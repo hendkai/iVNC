@@ -5775,7 +5775,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## clipboard-win 5.4.1
+## clipboard-win 5.5.0
 
 License: BSL-1.0
 Source: https://github.com/DoumanAsh/clipboard-win
@@ -13816,7 +13816,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## form_urlencoded 1.2.2
+## form_urlencoded 1.2.3
 
 License: MIT OR Apache-2.0
 Source: https://github.com/servo/rust-url
@@ -30311,7 +30311,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## pin-project-lite 0.2.17
+## pin-project-lite 0.2.19
 
 License: Apache-2.0 OR MIT
 Source: https://github.com/taiki-e/pin-project-lite
@@ -37288,7 +37288,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## rustix 1.1.4
+## rustix 1.1.6
 
 License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 Source: https://github.com/bytecodealliance/rustix
@@ -39257,7 +39257,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## serde 1.0.229
+## serde 1.0.230
 
 License: MIT OR Apache-2.0
 Source: https://github.com/serde-rs/serde
@@ -39467,7 +39467,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## serde_core 1.0.229
+## serde_core 1.0.230
 
 License: MIT OR Apache-2.0
 Source: https://github.com/serde-rs/serde
@@ -39677,7 +39677,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## serde_derive 1.0.229
+## serde_derive 1.0.230
 
 License: MIT OR Apache-2.0
 Source: https://github.com/serde-rs/serde
@@ -46669,7 +46669,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ----- END LICENSE-MIT -----
 
-## url 2.5.8
+## url 2.5.9
 
 License: MIT OR Apache-2.0
 Source: https://github.com/servo/rust-url

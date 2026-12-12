@@ -58,6 +58,13 @@ incidents require an early warning within 24 hours and a fuller notification wit
 from 11 December 2027. These dates and the then-current official guidance must be
 rechecked for every release.
 
+## AI-assisted development record
+
+AI tools were used while developing this software. The known contribution, the
+verification actually performed and the open items are recorded per release in
+`docs/compliance/AI_CONTRIBUTION.md`. That record does not claim human review
+that has not taken place.
+
 ## EU AI Act gate
 
 Regulation (EU) 2024/1689 is tracked even though the current iVNC product does not

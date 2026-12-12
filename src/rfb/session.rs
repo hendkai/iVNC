@@ -15,7 +15,7 @@ use std::{
     net::{Shutdown, TcpStream, ToSocketAddrs},
     sync::{
         Arc, Mutex,
-        mpsc::{self, Receiver, SendError, Sender, SyncSender, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -30,6 +30,9 @@ pub struct ConnectionOptions {
     pub color_mode: ColorMode,
     pub performance_mode: PerformanceMode,
     pub view_only: bool,
+    /// Set by automatic reconnects: the login method the Mac confirmed earlier.
+    /// A different method aborts the attempt before any credential is used.
+    pub expected_authentication: Option<AuthenticationMethod>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,8 +105,13 @@ impl ColorMode {
         debug_assert_eq!(wire.len(), rgba.len() / 4 * self.cpixel_bytes());
         match self {
             Self::FullColor => {
-                for (source, target) in wire.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
-                    target.copy_from_slice(&[source[0], source[1], source[2], 255]);
+                for (source, target) in wire
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    *target = [source[0], source[1], source[2], 255];
                 }
             }
             Self::FastRgb565 => decode_rgb565_row(wire, rgba),
@@ -112,8 +120,13 @@ impl ColorMode {
 }
 
 fn decode_rgb565_row(wire: &[u8], rgba: &mut [u8]) {
-    for (source, target) in wire.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
-        target.copy_from_slice(&rgb565_to_rgba(u16::from_le_bytes([source[0], source[1]])));
+    for (source, target) in wire
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *target = rgb565_to_rgba(u16::from_le_bytes(*source));
     }
 }
 
@@ -145,6 +158,8 @@ pub enum ClientCommand {
         y: u16,
         horizontal: i8,
         vertical: i8,
+        /// Buttons held down while scrolling; scrolling must not release them.
+        buttons: u8,
     },
     Clipboard(String),
     Disconnect,
@@ -235,6 +250,88 @@ pub struct SessionHandle {
 pub struct ClientSender {
     inner: Sender<WriterCommand>,
     pointer: Arc<Mutex<PointerQueue>>,
+    abort: Arc<ConnectionAbort>,
+}
+
+/// Coordinates a disconnect request with the phase the session is in.
+///
+/// * While connecting or authenticating there is no writer thread yet, so the
+///   request aborts the attempt immediately by closing the socket. Nothing
+///   further is sent to the Mac.
+/// * Once the session is established the request is only queued behind every
+///   earlier command (key and button releases included); the writer thread then
+///   closes the socket, so nothing the user sent before disconnecting is lost.
+///
+/// All transitions happen under one mutex, so a request can never fall between
+/// the two phases.
+#[derive(Default)]
+struct ConnectionAbort {
+    state: Mutex<AbortState>,
+}
+
+#[derive(Default)]
+struct AbortState {
+    /// The user asked to disconnect; errors caused by the closing socket are expected.
+    requested: bool,
+    /// The attempt was aborted before it was established.
+    cancelled: bool,
+    established: bool,
+    stream: Option<TcpStream>,
+}
+
+impl ConnectionAbort {
+    fn state(&self) -> std::sync::MutexGuard<'_, AbortState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Records a disconnect request. Returns true when it aborted a session that
+    /// was not established yet; false when it must be handled in order by the writer.
+    fn request_disconnect(&self) -> bool {
+        let mut state = self.state();
+        state.requested = true;
+        if state.established {
+            return false;
+        }
+        state.cancelled = true;
+        if let Some(stream) = state.stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        true
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state().cancelled
+    }
+
+    /// Errors after a disconnect request are the closing socket, not news for the UI.
+    fn disconnect_requested(&self) -> bool {
+        self.state().requested
+    }
+
+    fn register(&self, stream: &TcpStream) -> Result<()> {
+        let clone = stream.try_clone().context("cannot track connection")?;
+        let mut state = self.state();
+        if state.cancelled {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        state.stream = Some(clone);
+        Ok(())
+    }
+
+    /// Marks the handshake as finished. False when the attempt was cancelled first.
+    fn establish(&self) -> bool {
+        let mut state = self.state();
+        if state.cancelled {
+            return false;
+        }
+        state.established = true;
+        state.stream = None;
+        true
+    }
+
+    fn release(&self) {
+        self.state().stream = None;
+    }
 }
 
 #[derive(Default)]
@@ -252,6 +349,11 @@ enum WriterCommand {
 
 impl ClientSender {
     pub fn send(&self, command: ClientCommand) -> bool {
+        if matches!(command, ClientCommand::Disconnect) {
+            // Aborts a still-connecting attempt; an established session instead
+            // processes the queued Disconnect after every earlier command.
+            self.abort.request_disconnect();
+        }
         let mut pointer = self
             .pointer
             .lock()
@@ -313,6 +415,13 @@ impl ClientSender {
     }
 }
 
+/// A sender whose commands go nowhere; lets UI tests hold a "live" session handle.
+#[cfg(test)]
+pub(crate) fn detached_sender() -> (ClientSender, Box<dyn std::any::Any>) {
+    let (sender, receiver, pointer) = command_channel();
+    (sender, Box::new((receiver, pointer)))
+}
+
 fn command_channel() -> (
     ClientSender,
     Receiver<WriterCommand>,
@@ -324,6 +433,7 @@ fn command_channel() -> (
         ClientSender {
             inner,
             pointer: Arc::clone(&pointer),
+            abort: Arc::default(),
         },
         receiver,
         pointer,
@@ -350,11 +460,54 @@ fn resolve_writer_command(
     }
 }
 
+/// Test-only seams of a session; empty (and free) in release builds.
+#[derive(Clone, Default)]
+struct SessionHooks {
+    /// Holds the writer thread back until the test opens the gate.
+    #[cfg(test)]
+    writer_gate: Option<Arc<super::testkit::WriterGate>>,
+}
+
 pub fn spawn_session<F>(options: ConnectionOptions, notify: F) -> SessionHandle
 where
     F: Fn() + Send + Sync + 'static,
 {
+    #[cfg(test)]
+    super::testkit::assert_isolated_test_target(&options.host, options.port);
+    spawn_session_with_hooks(options, notify, SessionHooks::default())
+}
+
+/// Like `spawn_session`, but the writer waits for `gate` before it writes the
+/// first command, so a test controls the writer's lag deterministically.
+#[cfg(test)]
+pub(crate) fn spawn_session_gated<F>(
+    options: ConnectionOptions,
+    notify: F,
+    gate: Arc<super::testkit::WriterGate>,
+) -> SessionHandle
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    super::testkit::assert_isolated_test_target(&options.host, options.port);
+    spawn_session_with_hooks(
+        options,
+        notify,
+        SessionHooks {
+            writer_gate: Some(gate),
+        },
+    )
+}
+
+fn spawn_session_with_hooks<F>(
+    options: ConnectionOptions,
+    notify: F,
+    hooks: SessionHooks,
+) -> SessionHandle
+where
+    F: Fn() + Send + Sync + 'static,
+{
     let (command_tx, command_rx, pointer_queue) = command_channel();
+    let abort = Arc::clone(&command_tx.abort);
     // Keep latency and memory bounded if rendering temporarily falls behind.
     let (event_tx, event_rx) = mpsc::sync_channel(4);
     let event_tx = EventSender {
@@ -364,8 +517,21 @@ where
     thread::Builder::new()
         .name("ivnc-rfb-reader".into())
         .spawn(move || {
-            if let Err(error) = run(options, command_rx, pointer_queue, &event_tx) {
-                let _ = event_tx.send(ServerEvent::Error(format!("{error:#}")));
+            let result = run(
+                options,
+                command_rx,
+                pointer_queue,
+                &event_tx,
+                &abort,
+                &hooks,
+            );
+            abort.release();
+            // A session the user cancelled ends quietly instead of reporting the
+            // read error caused by closing its own socket.
+            if let Err(error) = result
+                && !abort.disconnect_requested()
+            {
+                let _ = event_tx.send(ServerEvent::Error(describe_session_error(&error)));
             }
         })
         .expect("failed to start RFB reader thread");
@@ -375,21 +541,57 @@ where
     }
 }
 
+fn describe_session_error(error: &anyhow::Error) -> String {
+    use std::io::ErrorKind;
+    match error
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+    {
+        Some(
+            ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe,
+        ) => "Connection to the Mac was lost (the Mac closed the connection)".into(),
+        Some(ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            "Connection timed out while waiting for the Mac to answer".into()
+        }
+        _ => format!("{error:#}"),
+    }
+}
+
 fn run(
     options: ConnectionOptions,
     commands: Receiver<WriterCommand>,
     pointer_queue: Arc<Mutex<PointerQueue>>,
     events: &EventSender,
+    abort: &ConnectionAbort,
+    #[cfg_attr(not(test), allow(unused_variables))] hooks: &SessionHooks,
 ) -> Result<()> {
-    let mut stream = connect_with_timeout(options.host.trim(), options.port)?;
+    let mut stream = connect_with_timeout(options.host.trim(), options.port, abort)?;
+    abort.register(&stream)?;
+    if abort.is_cancelled() {
+        // Cancelled while the TCP connection was being established: send nothing.
+        return Ok(());
+    }
     configure_transport(&stream)?;
-    let authentication = handshake(&mut stream, options.username.as_deref(), &options.password)?;
+    let authentication = handshake(
+        &mut stream,
+        options.username.as_deref(),
+        &options.password,
+        options.expected_authentication,
+    )?;
     let (width, height, name) = server_init(&mut stream)?;
     ensure_safe_dimensions(width, height)?;
     set_pixel_format(&mut stream, options.color_mode)?;
     let initial_encoding = EncodingPreference::for_mode(options.performance_mode);
     set_encodings(&mut stream, initial_encoding)?;
     request_update(&mut stream, false, width, height)?;
+    if !abort.establish() {
+        // Cancelled during the final handshake steps: close without reporting.
+        return Ok(());
+    }
     events
         .send(ServerEvent::Connected {
             name,
@@ -406,9 +608,19 @@ fn run(
 
     let writer = SerializedWriter::new(stream.try_clone()?);
     let input_writer = writer.clone();
+    #[cfg(test)]
+    let writer_gate = hooks.writer_gate.clone();
+    // Dropped when the writer thread ends; the reader waits for that on a requested
+    // disconnect instead of closing the socket under the writer's queued input.
+    let (writer_done_signal, writer_done) = mpsc::channel::<()>();
     let _writer_thread = thread::Builder::new()
         .name("ivnc-rfb-writer".into())
         .spawn(move || {
+            let _writer_done_signal = writer_done_signal;
+            #[cfg(test)]
+            if let Some(gate) = &writer_gate {
+                gate.wait_open();
+            }
             while let Ok(command) = commands.recv() {
                 let Some(command) = resolve_writer_command(command, &pointer_queue) else {
                     continue;
@@ -429,7 +641,8 @@ fn run(
                             y,
                             horizontal,
                             vertical,
-                        } => scroll(writer, x, y, horizontal, vertical),
+                            buttons,
+                        } => scroll(writer, x, y, horizontal, vertical, buttons),
                         ClientCommand::Clipboard(text) => clipboard(writer, &text),
                         ClientCommand::Disconnect => unreachable!(),
                     }),
@@ -456,9 +669,27 @@ fn run(
         initial_encoding,
         &writer,
     );
+    if abort.disconnect_requested() {
+        // The UI already dropped this session (and may have dropped its event
+        // receiver, which makes the reader fail). The writer still owes the Mac the
+        // queued releases and then closes the socket itself; do not cut it off.
+        let _ = wait_for_writer(&writer_done, DISCONNECT_DRAIN_LIMIT);
+    }
     let _ = reader.inner.shutdown(Shutdown::Both);
     events.send(ServerEvent::Disconnected).ok();
     result
+}
+
+/// Longest an orderly disconnect may take to hand queued input to the Mac before
+/// the session closes the socket anyway. Equals the per-write socket timeout.
+const DISCONNECT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Waits until the writer thread has ended (true) or `limit` has passed (false).
+fn wait_for_writer(writer_done: &Receiver<()>, limit: Duration) -> bool {
+    matches!(
+        writer_done.recv_timeout(limit),
+        Err(RecvTimeoutError::Disconnected) | Ok(())
+    )
 }
 
 fn configure_transport(stream: &TcpStream) -> Result<()> {
@@ -475,7 +706,7 @@ fn configure_transport(stream: &TcpStream) -> Result<()> {
     Ok(())
 }
 
-fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream> {
+fn connect_with_timeout(host: &str, port: u16, abort: &ConnectionAbort) -> Result<TcpStream> {
     let addresses: Vec<_> = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("cannot resolve Mac address {host}"))?
@@ -488,6 +719,9 @@ fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream> {
     let timeout = Duration::from_secs(8);
     let mut last_error = None;
     for (index, address) in addresses.iter().enumerate() {
+        // Name resolution and a single endpoint attempt cannot be interrupted, but
+        // no further endpoint is tried once the user has cancelled.
+        ensure!(!abort.is_cancelled(), "connection attempt cancelled");
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
@@ -499,9 +733,33 @@ fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream> {
             Err(error) => last_error = Some(error),
         }
     }
-    let detail =
-        last_error.map_or_else(|| "connection timed out".into(), |error| error.to_string());
-    bail!("cannot connect to {host}:{port} within 8 seconds: {detail}")
+    Err(describe_connect_failure(host, port, last_error))
+}
+
+/// The error shown when no endpoint could be reached. Built from the last OS
+/// error so a refused port, a timeout and other failures stay distinguishable.
+fn describe_connect_failure(
+    host: &str,
+    port: u16,
+    last_error: Option<std::io::Error>,
+) -> anyhow::Error {
+    use std::io::ErrorKind;
+    match last_error {
+        Some(error) if error.kind() == ErrorKind::ConnectionRefused => {
+            anyhow::anyhow!("cannot connect to {host}:{port}: connection refused ({error})")
+        }
+        Some(error) if error.kind() != ErrorKind::TimedOut => {
+            anyhow::anyhow!("cannot connect to {host}:{port}: {error}")
+        }
+        Some(error) => {
+            anyhow::anyhow!("cannot connect to {host}:{port} within 8 seconds: {error}")
+        }
+        None => {
+            anyhow::anyhow!(
+                "cannot connect to {host}:{port} within 8 seconds: connection timed out"
+            )
+        }
+    }
 }
 
 struct TrackedStream {
@@ -570,6 +828,7 @@ fn handshake(
     stream: &mut TcpStream,
     username: Option<&str>,
     password: &str,
+    expected: Option<AuthenticationMethod>,
 ) -> Result<AuthenticationMethod> {
     let mut banner = [0_u8; 12];
     stream.read_exact(&mut banner)?;
@@ -584,11 +843,14 @@ fn handshake(
         })?;
         let count = read_u8(stream)? as usize;
         if count == 0 {
-            bail!("server rejected connection: {}", read_reason(stream)?);
+            bail!("server rejected connection: {}", rejection_reason(stream));
         }
         let mut types = vec![0; count];
         stream.read_exact(&mut types)?;
         let selected = choose_security_type(&types, username, password)?;
+        // Nothing is written (so no credential-derived answer is ever produced) if
+        // the Mac no longer offers the login method the session was confirmed with.
+        ensure_expected_authentication(security_method(selected), expected)?;
         stream.write_all(&[selected])?;
         match selected {
             2 => authenticate(stream, password)?,
@@ -613,16 +875,21 @@ fn handshake(
     } else {
         stream.write_all(b"RFB 003.003\n")?;
         let security_type = read_u32(stream)?;
+        if security_type == 0 {
+            bail!("server rejected connection: {}", rejection_reason(stream));
+        }
+        // The same rules as RFB 3.7+: the chosen login mode decides, never the
+        // server, and nothing is answered if the method is not the selected one.
+        let method = rfb33_security_method(security_type, username, password)?;
+        ensure_expected_authentication(method, expected)?;
         match security_type {
-            1 => (),
             2 => authenticate(stream, password)?,
             30 => authenticate_ard(
                 stream,
                 username.context("server requires a Mac account username")?,
                 password,
             )?,
-            0 => bail!("server rejected connection: {}", read_reason(stream)?),
-            _ => bail!("unsupported RFB 3.3 security type"),
+            _ => (),
         }
         if security_type == 2 || security_type == 30 {
             let status = read_u32(stream)?;
@@ -637,6 +904,62 @@ fn handshake(
     };
     stream.write_all(&[1])?;
     Ok(authentication)
+}
+
+fn security_method(security_type: u8) -> AuthenticationMethod {
+    match security_type {
+        2 => AuthenticationMethod::VncPassword,
+        30 => AuthenticationMethod::MacAccount,
+        _ => AuthenticationMethod::None,
+    }
+}
+
+/// Validates the single security type an RFB 3.3 server dictates against the
+/// login mode the user selected (a user name means Mac-account mode).
+fn rfb33_security_method(
+    security_type: u32,
+    username: Option<&str>,
+    password: &str,
+) -> Result<AuthenticationMethod> {
+    let method = match security_type {
+        1 | 2 | 30 => security_method(security_type as u8),
+        _ => bail!("unsupported RFB 3.3 security type"),
+    };
+    if username.is_some() && method != AuthenticationMethod::MacAccount {
+        bail!(
+            "Mac account authentication is not enabled by this server; use VNC password mode or enable account access on the Mac (offered type: {security_type})"
+        );
+    }
+    if username.is_none() && method == AuthenticationMethod::MacAccount {
+        bail!("server requires a Mac account username");
+    }
+    if method == AuthenticationMethod::VncPassword && password.is_empty() {
+        bail!("server offers no supported VNC security type (a VNC password is required)");
+    }
+    Ok(method)
+}
+
+/// An automatic reconnect must use the login method the Mac confirmed earlier;
+/// anything else ends the attempt before a credential-derived answer is sent.
+fn ensure_expected_authentication(
+    actual: AuthenticationMethod,
+    expected: Option<AuthenticationMethod>,
+) -> Result<()> {
+    if let Some(expected) = expected {
+        ensure!(
+            actual == expected,
+            "login method changed (confirmed: {}, now offered: {}) - press Connect to sign in again",
+            expected.label(),
+            actual.label()
+        );
+    }
+    Ok(())
+}
+
+/// The server explicitly refused the connection; keep that fact even when its
+/// reason text cannot be read, so the refusal is never mistaken for a network loss.
+fn rejection_reason(stream: &mut impl Read) -> String {
+    read_reason(stream).unwrap_or_else(|_| "no reason given by the server".into())
 }
 
 fn choose_security_type(types: &[u8], username: Option<&str>, password: &str) -> Result<u8> {
@@ -699,7 +1022,7 @@ fn authenticate_ard(stream: &mut TcpStream, username: &str, password: &str) -> R
     OsRng.fill_bytes(&mut credentials);
     write_ard_credential(&mut credentials[..64], username, "Mac username")?;
     write_ard_credential(&mut credentials[64..], password, "Mac login password")?;
-    for block in credentials.chunks_exact_mut(16) {
+    for block in credentials.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(block));
     }
 
@@ -1110,6 +1433,10 @@ impl Framebuffer {
         height: usize,
     ) -> Result<()> {
         self.check(x, y, width, height)?;
+        if width == 0 || height == 0 {
+            // An empty rectangle carries no pixel data.
+            return Ok(());
+        }
         let mut wire_row = (self.color_mode == ColorMode::FastRgb565)
             .then(|| vec![0_u8; width * self.color_mode.bytes_per_pixel()]);
         for target_y in y..y + height {
@@ -1352,8 +1679,8 @@ impl Framebuffer {
         self.check(x, y, width, height)?;
         for row in y..y + height {
             let start = (row * self.width + x) * 4;
-            for pixel in self.pixels[start..start + width * 4].chunks_exact_mut(4) {
-                pixel.copy_from_slice(&color);
+            for pixel in self.pixels[start..start + width * 4].as_chunks_mut::<4>().0 {
+                *pixel = color;
             }
         }
         Ok(())
@@ -1395,7 +1722,9 @@ impl Framebuffer {
             let start = (row * self.width + rectangle.x) * 4;
             pixels.extend(
                 self.pixels[start..start + rectangle.width * 4]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| Color32::from_rgb(pixel[0], pixel[1], pixel[2])),
             );
         }
@@ -1593,7 +1922,17 @@ fn key<W: Write>(stream: &mut W, keysym: u32, down: bool) -> Result<()> {
     stream.write_all(&message)?;
     Ok(())
 }
-fn scroll<W: Write>(stream: &mut W, x: u16, y: u16, horizontal: i8, vertical: i8) -> Result<()> {
+/// Sends wheel steps as button-4..7 presses. `buttons` are the mouse buttons the
+/// user holds down meanwhile; they stay pressed in every message, so scrolling
+/// during a drag neither releases nor changes them.
+fn scroll<W: Write>(
+    stream: &mut W,
+    x: u16,
+    y: u16,
+    horizontal: i8,
+    vertical: i8,
+    buttons: u8,
+) -> Result<()> {
     for (count, bit) in [
         (
             vertical.unsigned_abs().min(12),
@@ -1605,8 +1944,8 @@ fn scroll<W: Write>(stream: &mut W, x: u16, y: u16, horizontal: i8, vertical: i8
         ),
     ] {
         for _ in 0..count {
-            pointer(stream, x, y, bit)?;
-            pointer(stream, x, y, 0)?;
+            pointer(stream, x, y, buttons | bit)?;
+            pointer(stream, x, y, buttons)?;
         }
     }
     Ok(())
@@ -1733,7 +2072,13 @@ mod tests {
     fn copy_rect_handles_horizontal_overlap() {
         let mut framebuffer = one_row(&[1, 2, 3, 4]);
         framebuffer.copy_rect(0, 0, 1, 0, 3, 1).unwrap();
-        let red: Vec<_> = framebuffer.pixels.chunks_exact(4).map(|p| p[0]).collect();
+        let red: Vec<_> = framebuffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect();
         assert_eq!(red, [1, 1, 2, 3]);
     }
 
@@ -1744,7 +2089,13 @@ mod tests {
             framebuffer.pixels[row * 4..row * 4 + 4].copy_from_slice(&[value, 0, 0, 255]);
         }
         framebuffer.copy_rect(0, 0, 0, 1, 1, 3).unwrap();
-        let red: Vec<_> = framebuffer.pixels.chunks_exact(4).map(|p| p[0]).collect();
+        let red: Vec<_> = framebuffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect();
         assert_eq!(red, [1, 1, 2, 3]);
     }
 
@@ -1784,7 +2135,7 @@ mod tests {
         const ITERATIONS: usize = 5;
 
         let mut wire = vec![0_u8; PIXELS * 4];
-        for (index, pixel) in wire.chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in wire.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel.copy_from_slice(&[index as u8, (index >> 8) as u8, (index >> 16) as u8, 0]);
         }
         let rectangle = Rect {
@@ -1835,8 +2186,8 @@ mod tests {
         let mut framebuffer = Framebuffer::new(2, 2).unwrap();
         let mut wire = Cursor::new(vec![2, 10, 20, 30, 0]);
         framebuffer.hextile(&mut wire, 0, 0, 2, 2).unwrap();
-        for pixel in framebuffer.pixels.chunks_exact(4) {
-            assert_eq!(pixel, [10, 20, 30, 255]);
+        for pixel in framebuffer.pixels.as_chunks::<4>().0 {
+            assert_eq!(*pixel, [10, 20, 30, 255]);
         }
     }
 
@@ -1887,8 +2238,8 @@ mod tests {
     fn zrle_solid_tile() {
         let mut framebuffer = Framebuffer::new(2, 2).unwrap();
         framebuffer.zrle_tiles(&[1, 9, 8, 7], 0, 0, 2, 2).unwrap();
-        for pixel in framebuffer.pixels.chunks_exact(4) {
-            assert_eq!(pixel, [9, 8, 7, 255]);
+        for pixel in framebuffer.pixels.as_chunks::<4>().0 {
+            assert_eq!(*pixel, [9, 8, 7, 255]);
         }
     }
 
@@ -1909,8 +2260,8 @@ mod tests {
         framebuffer
             .zrle_tiles(&[128, 7, 8, 9, 3], 0, 0, 4, 1)
             .unwrap();
-        for pixel in framebuffer.pixels.chunks_exact(4) {
-            assert_eq!(pixel, [7, 8, 9, 255]);
+        for pixel in framebuffer.pixels.as_chunks::<4>().0 {
+            assert_eq!(*pixel, [7, 8, 9, 255]);
         }
     }
 
@@ -1919,8 +2270,8 @@ mod tests {
         let mut framebuffer = Framebuffer::new(4, 1).unwrap();
         let data = [130, 1, 2, 3, 7, 8, 9, 0x81, 3];
         framebuffer.zrle_tiles(&data, 0, 0, 4, 1).unwrap();
-        for pixel in framebuffer.pixels.chunks_exact(4) {
-            assert_eq!(pixel, [7, 8, 9, 255]);
+        for pixel in framebuffer.pixels.as_chunks::<4>().0 {
+            assert_eq!(*pixel, [7, 8, 9, 255]);
         }
     }
 
@@ -1942,7 +2293,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((shape.width, shape.height, shape.hotspot_x), (10, 1, 1));
-        let alpha: Vec<_> = shape.rgba.chunks_exact(4).map(|pixel| pixel[3]).collect();
+        let alpha: Vec<_> = shape
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect();
         assert_eq!(alpha, [255, 0, 255, 0, 0, 0, 0, 0, 0, 255]);
         assert_eq!(&shape.rgba[4..7], [0, 0, 0]);
     }
@@ -2235,6 +2592,179 @@ mod tests {
         assert_eq!(notifications.load(Ordering::Relaxed), 1);
     }
 
+    use crate::rfb::testkit::{ClientMessage, MockServer, Script, WriterGate};
+
+    fn test_options(port: u16) -> ConnectionOptions {
+        ConnectionOptions {
+            host: "127.0.0.1".into(),
+            port,
+            password: "synthetic".into(),
+            username: None,
+            color_mode: ColorMode::FullColor,
+            performance_mode: PerformanceMode::Auto,
+            view_only: false,
+            expected_authentication: None,
+        }
+    }
+
+    #[test]
+    fn cancelling_while_connecting_stops_the_attempt_before_credentials_are_sent() {
+        let server = MockServer::start(vec![Script::StallAfterVersion]);
+        let session = spawn_session(test_options(server.port), || {});
+        // The client has sent its version and now waits inside the handshake.
+        assert!(server.wait_ready(1));
+
+        // Whether the command queue is still open is not part of the contract.
+        let _ = session.commands.send(ClientCommand::Disconnect);
+
+        // A cancelled attempt ends quietly: no error event, thread gone, socket closed.
+        match session.events.recv_timeout(Duration::from_secs(5)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => (),
+            other => panic!("cancelled attempt must end without events, got {other:?}"),
+        }
+        let outcome = server.finish().remove(0);
+        assert!(
+            outcome.peer_closed,
+            "the client must close the socket promptly"
+        );
+        assert_eq!(
+            outcome.bytes_after_version, 0,
+            "nothing may be sent after cancel"
+        );
+    }
+
+    #[test]
+    fn orderly_disconnect_delivers_every_queued_message_before_the_socket_ends() {
+        let server = MockServer::start(vec![Script::Complete]);
+        let session = spawn_session(test_options(server.port), || {});
+        match session.events.recv_timeout(Duration::from_secs(5)) {
+            Ok(ServerEvent::Connected { .. }) => (),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        let key = |keysym, down| ClientCommand::Key { keysym, down };
+        assert!(session.commands.send(key(0xff51, true)));
+        for index in 0..4000_u32 {
+            assert!(
+                session
+                    .commands
+                    .send(key(0x41 + index % 20, index % 2 == 0))
+            );
+        }
+        assert!(session.commands.send(key(0xff51, false)));
+        let _ = session.commands.send(ClientCommand::Disconnect);
+        // A second Disconnect must be harmless.
+        let _ = session.commands.send(ClientCommand::Disconnect);
+
+        let outcome = server.finish().remove(0);
+        // The closing socket after a requested disconnect is not an error for the UI.
+        while let Ok(event) = session.events.recv_timeout(Duration::from_secs(2)) {
+            assert!(
+                !matches!(event, ServerEvent::Error(_)),
+                "unexpected error after disconnect: {event:?}"
+            );
+        }
+        let input = outcome.input();
+        assert_eq!(input.len(), 4002, "queued input was lost on disconnect");
+        assert_eq!(
+            input.last(),
+            Some(&ClientMessage::Key {
+                keysym: 0xff51,
+                down: false
+            })
+        );
+        assert!(outcome.peer_closed);
+    }
+
+    #[test]
+    fn disconnect_request_aborts_before_establishment_and_queues_after_it() {
+        // Requested while connecting: the attempt is cancelled and cannot establish.
+        let connecting = ConnectionAbort::default();
+        assert!(connecting.request_disconnect());
+        assert!(connecting.is_cancelled());
+        assert!(!connecting.establish());
+
+        // Requested after establishment: nothing is aborted, the writer orders it.
+        let established = ConnectionAbort::default();
+        assert!(established.establish());
+        assert!(!established.request_disconnect());
+        assert!(!established.is_cancelled());
+        assert!(established.disconnect_requested());
+
+        // Requested twice is harmless.
+        assert!(connecting.request_disconnect());
+    }
+
+    #[test]
+    fn a_socket_registered_after_cancel_is_closed_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let abort = ConnectionAbort::default();
+        assert!(abort.request_disconnect());
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        abort.register(&client).unwrap();
+        accepted
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        // The socket must really be closed: end of stream or a reset, never just
+        // a read timeout.
+        match accepted.read(&mut byte) {
+            Ok(0) => (),
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ),
+                "the socket was not closed: {error:?}"
+            ),
+            Ok(count) => panic!("unexpected {count} bytes"),
+        }
+        assert!(!abort.establish());
+    }
+
+    #[test]
+    fn a_cancelled_attempt_never_connects_to_the_endpoint() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let abort = ConnectionAbort::default();
+        abort.request_disconnect();
+        let error = connect_with_timeout("127.0.0.1", port, &abort).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert!(listener.accept().is_err(), "a cancelled attempt connected");
+    }
+
+    #[test]
+    fn zero_sized_raw_rectangles_are_accepted_without_panicking() {
+        let mut framebuffer = Framebuffer::new(3, 2).unwrap();
+        framebuffer
+            .raw(&mut Cursor::new(Vec::<u8>::new()), 0, 0, 0, 1)
+            .unwrap();
+        framebuffer
+            .raw(&mut Cursor::new(Vec::<u8>::new()), 1, 1, 2, 0)
+            .unwrap();
+        assert!(framebuffer.pixels.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn closed_and_stalled_connections_get_understandable_messages() {
+        use std::io::{Error, ErrorKind};
+        let eof = anyhow::Error::from(Error::from(ErrorKind::UnexpectedEof));
+        assert_eq!(
+            describe_session_error(&eof),
+            "Connection to the Mac was lost (the Mac closed the connection)"
+        );
+        let reset = anyhow::Error::from(Error::from(ErrorKind::ConnectionReset));
+        assert!(describe_session_error(&reset).contains("the Mac closed the connection"));
+        let stalled = anyhow::Error::from(Error::from(ErrorKind::WouldBlock));
+        assert!(describe_session_error(&stalled).contains("timed out"));
+        let other = anyhow::anyhow!("server does not speak RFB");
+        assert_eq!(describe_session_error(&other), "server does not speak RFB");
+    }
+
     #[test]
     fn complete_rfb_38_session_negotiates_vnc_auth_and_receives_pixels() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2322,10 +2852,13 @@ mod tests {
                 color_mode: ColorMode::FullColor,
                 performance_mode: PerformanceMode::Auto,
                 view_only: false,
+                expected_authentication: None,
             },
             command_rx,
             pointer_queue,
             &events,
+            &ConnectionAbort::default(),
+            &SessionHooks::default(),
         );
         assert!(result.is_err());
         server.join().unwrap();
@@ -2412,7 +2945,7 @@ mod tests {
             let shared = padded_big_endian(&shared, key_length).unwrap();
             let key = Md5::digest(shared);
             let cipher = Aes128::new_from_slice(&key).unwrap();
-            for block in encrypted.chunks_exact_mut(16) {
+            for block in encrypted.as_chunks_mut::<16>().0 {
                 cipher.decrypt_block(GenericArray::from_mut_slice(block));
             }
             assert_eq!(&encrypted[..6], b"hanna\0");
@@ -2515,7 +3048,7 @@ mod tests {
 
         let mut client = TcpStream::connect(address).unwrap();
         assert_eq!(
-            handshake(&mut client, None, "").unwrap(),
+            handshake(&mut client, None, "", None).unwrap(),
             AuthenticationMethod::None
         );
         server.join().unwrap();
@@ -2596,5 +3129,225 @@ mod tests {
         assert_eq!(&wire[4..8], &[16, 16, 0, 1]);
         assert_eq!(&wire[8..14], &[0, 31, 0, 63, 0, 31]);
         assert_eq!(&wire[14..17], &[11, 5, 0]);
+    }
+
+    // ---- Correction round 2: lifecycle, login-method binding, isolation ----
+
+    fn wait_connected(session: &SessionHandle) {
+        loop {
+            match session.events.recv_timeout(Duration::from_secs(10)) {
+                Ok(ServerEvent::Connected { .. }) => return,
+                Ok(_) => (),
+                Err(error) => panic!("session never connected: {error:?}"),
+            }
+        }
+    }
+
+    fn session_error(options: ConnectionOptions) -> String {
+        let session = spawn_session(options, || {});
+        loop {
+            match session.events.recv_timeout(Duration::from_secs(10)) {
+                Ok(ServerEvent::Error(text)) => return text,
+                Ok(ServerEvent::Connected { .. }) => panic!("the session connected"),
+                Ok(_) => (),
+                Err(error) => panic!("no session error: {error:?}"),
+            }
+        }
+    }
+
+    fn key_message(keysym: u32, down: bool) -> ClientMessage {
+        ClientMessage::Key { keysym, down }
+    }
+
+    #[test]
+    fn a_frame_after_the_ui_dropped_its_receiver_cannot_cut_off_the_orderly_disconnect() {
+        let server = MockServer::start(vec![Script::Complete]);
+        let gate = WriterGate::closed();
+        let session = spawn_session_gated(test_options(server.port), || {}, gate.clone());
+        wait_connected(&session);
+
+        // Exactly what the UI does on Disconnect: queue the releases, then the
+        // Disconnect, then drop its event receiver.
+        let queued = [
+            ClientCommand::Key {
+                keysym: 0xffe1,
+                down: true,
+            },
+            ClientCommand::Pointer {
+                x: 10,
+                y: 10,
+                buttons: 1,
+            },
+            ClientCommand::Pointer {
+                x: 10,
+                y: 10,
+                buttons: 0,
+            },
+            ClientCommand::Key {
+                keysym: 0xffe1,
+                down: false,
+            },
+        ];
+        for command in queued {
+            assert!(session.commands.send(command));
+        }
+        assert!(session.commands.send(ClientCommand::Disconnect));
+        drop(session.events);
+
+        // The writer is held back; meanwhile the Mac sends a picture update that
+        // the vanished UI cannot take any more.
+        server.push_empty_frame();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while server.closed_by_peer() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            server.closed_by_peer(),
+            0,
+            "the reader closed the socket before the writer sent the queued releases"
+        );
+
+        gate.open();
+        let outcome = server.finish().remove(0);
+        assert_eq!(
+            outcome.input(),
+            [
+                key_message(0xffe1, true),
+                ClientMessage::Pointer {
+                    x: 10,
+                    y: 10,
+                    buttons: 1
+                },
+                ClientMessage::Pointer {
+                    x: 10,
+                    y: 10,
+                    buttons: 0
+                },
+                key_message(0xffe1, false),
+            ]
+        );
+        assert!(outcome.peer_closed, "the session never closed its socket");
+    }
+
+    #[test]
+    fn rfb33_password_login_is_refused_in_account_mode_without_sending_credentials() {
+        let server = MockServer::start(vec![Script::Rfb33Offers(2)]);
+        let mut options = test_options(server.port);
+        options.username = Some("synthetic-user".into());
+        let text = session_error(options);
+        assert!(text.contains("not enabled"), "{text}");
+        let outcome = server.finish().remove(0);
+        assert_eq!(
+            outcome.bytes_after_version, 0,
+            "credential-derived bytes were sent"
+        );
+    }
+
+    #[test]
+    fn rfb33_password_login_without_a_password_answers_nothing() {
+        let server = MockServer::start(vec![Script::Rfb33Offers(2)]);
+        let mut options = test_options(server.port);
+        options.password = String::new();
+        let text = session_error(options);
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("no supported vnc security"),
+            "{text}"
+        );
+        assert_eq!(server.finish().remove(0).bytes_after_version, 0);
+    }
+
+    #[test]
+    fn a_changed_login_method_aborts_before_any_credential_is_used() {
+        let server = MockServer::start(vec![Script::Rfb38Offers(&[2])]);
+        let mut options = test_options(server.port);
+        // The confirmed session used no authentication at all.
+        options.expected_authentication = Some(AuthenticationMethod::None);
+        let text = session_error(options);
+        assert!(text.contains("login method changed"), "{text}");
+        assert_eq!(
+            server.finish().remove(0).bytes_after_version,
+            0,
+            "the client answered a login method it had not confirmed"
+        );
+    }
+
+    #[test]
+    fn a_downgraded_login_method_is_not_accepted_silently_either() {
+        let server = MockServer::start(vec![Script::Complete]);
+        let mut options = test_options(server.port);
+        options.expected_authentication = Some(AuthenticationMethod::VncPassword);
+        let text = session_error(options);
+        assert!(text.contains("login method changed"), "{text}");
+        drop(server);
+    }
+
+    #[test]
+    fn the_confirmed_login_method_still_connects() {
+        let server = MockServer::start(vec![Script::Complete]);
+        let mut options = test_options(server.port);
+        options.expected_authentication = Some(AuthenticationMethod::None);
+        let session = spawn_session(options, || {});
+        wait_connected(&session);
+        session.commands.send(ClientCommand::Disconnect);
+        drop(server);
+    }
+
+    #[test]
+    #[should_panic(expected = "test isolation")]
+    fn tests_cannot_target_names_or_unregistered_ports() {
+        let _ = spawn_session(
+            ConnectionOptions {
+                host: "mac.local".into(),
+                ..test_options(5900)
+            },
+            || {},
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "test isolation")]
+    fn tests_cannot_target_a_loopback_port_no_mock_server_owns() {
+        let _ = spawn_session(test_options(5900), || {});
+    }
+
+    #[test]
+    fn connect_failures_are_described_from_the_os_error() {
+        use std::io::{Error, ErrorKind};
+        let refused = describe_connect_failure(
+            "mac.example",
+            5900,
+            Some(Error::from(ErrorKind::ConnectionRefused)),
+        )
+        .to_string();
+        assert!(refused.contains("connection refused"), "{refused}");
+        assert!(!refused.contains("within 8 seconds"), "{refused}");
+        let timed_out =
+            describe_connect_failure("mac.example", 5900, Some(Error::from(ErrorKind::TimedOut)))
+                .to_string();
+        assert!(timed_out.contains("within 8 seconds"), "{timed_out}");
+        let unreachable = describe_connect_failure(
+            "mac.example",
+            5900,
+            Some(Error::from(ErrorKind::HostUnreachable)),
+        )
+        .to_string();
+        assert!(!unreachable.contains("within 8 seconds"), "{unreachable}");
+        let nothing = describe_connect_failure("mac.example", 5900, None).to_string();
+        assert!(nothing.contains("within 8 seconds"), "{nothing}");
+    }
+
+    #[test]
+    fn the_reader_waits_for_the_writer_but_never_longer_than_the_limit() {
+        // Writer already finished (its signal sender dropped): no waiting.
+        let (signal, done) = mpsc::channel::<()>();
+        drop(signal);
+        assert!(wait_for_writer(&done, Duration::from_secs(5)));
+        // Writer still running: the wait ends at the limit instead of hanging.
+        let (signal, done) = mpsc::channel::<()>();
+        let started = Instant::now();
+        assert!(!wait_for_writer(&done, Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(signal);
     }
 }

@@ -13,7 +13,9 @@ a separate paid commercial license. See [`LICENSE.md`](LICENSE.md). This is a
 source-available dual-license model, not an OSI open-source license.
 
 Engineering and release gates for the EU Cyber Resilience Act, AI Act and privacy
-are documented in [`COMPLIANCE.md`](COMPLIANCE.md). This is readiness documentation,
+are documented in [`COMPLIANCE.md`](COMPLIANCE.md); the record of AI-assisted
+development is in [`docs/compliance/AI_CONTRIBUTION.md`](https://github.com/hendkai/iVNC/blob/main/docs/compliance/AI_CONTRIBUTION.md); release
+changes are listed in [`CHANGELOG.md`](https://github.com/hendkai/iVNC/blob/main/CHANGELOG.md). This is readiness documentation,
 not legal advice or a declaration of conformity.
 
 ## Configure the Mac to control
@@ -38,8 +40,9 @@ truncating credentials and causing a misleading authentication failure.
 After connection, the status line shows the authentication method actually
 negotiated with the Mac. Authentication, DNS, timeout and refused-connection
 errors show mode-specific setup guidance directly in the connection card.
-DNS, IPv4 and IPv6 endpoints use a bounded eight-second
-connection window so unreachable hosts do not leave the UI hanging indefinitely.
+IPv4 and IPv6 endpoints share a bounded eight-second
+connection window so unreachable hosts do not leave the UI hanging indefinitely
+(name resolution happens before that window and cannot be interrupted).
 Macs advertising Apple Screen Sharing are discovered in the background through
 Bonjour/DNS-SD (`_rfb._tcp`) and can be selected directly from the connection card;
 manual host/IP entry remains available for routed networks and VPNs.
@@ -51,9 +54,21 @@ between launches. Passwords stay in memory only and are never saved to disk.
 After a previously successful session, optional automatic reconnect uses bounded
 exponential backoff while retaining the password only for the current process.
 Its live countdown cannot be overwritten by the following disconnect event and
-keeps the last concrete error plus the matching troubleshooting hint visible.
-The user can reconnect immediately or cancel the pending attempt; disabling
-automatic reconnect also cancels an already scheduled countdown atomically.
+keeps the last concrete error plus the matching troubleshooting hint visible, even
+when the terminal error is delivered in a later UI update.
+Automatic reconnect resumes only the session the Mac confirmed, with exactly its
+host, port, login mode, user name and password; if any of these is edited while
+the countdown runs, the retry is cancelled and a new explicit Connect is required,
+so credentials are never sent to a different target. An attempt that is already
+underway when the form is edited is cancelled at the next UI update; it only ever
+targeted the previously confirmed Mac. The login method the Mac confirmed is part
+of that session: if the Mac now offers a different one, the attempt ends before
+any credential-derived answer is sent. Rejected logins, refusals by the Mac,
+protocol mismatches and protocol violations are not retried automatically; only
+transport failures (lost or refused connection, timeout, name not resolving yet) are.
+The user can reconnect immediately or cancel the pending attempt ("Cancel
+automatic retry" ends only the current retry chain and keeps the saved setting);
+unticking automatic reconnect also cancels an already scheduled countdown.
 TCP keepalive detects silently broken Wi-Fi/VPN paths so they can enter the same
 reconnect flow instead of remaining indefinitely half-open.
 Use either mode only on a trusted LAN or through a VPN/SSH tunnel because the
@@ -100,7 +115,7 @@ Regenerate `THIRD_PARTY_NOTICES.md` after dependency changes with
 
 CI runs formatting, tests and warning-free Clippy on Windows, Linux, Apple
 Silicon macOS and Intel macOS. Pushing an intentional version tag such as
-`v0.1.0` additionally verifies that it matches `Cargo.toml`, generates SHA-256
+`v0.1.1` additionally verifies that it matches `Cargo.toml`, generates SHA-256
 checksums and publishes all four packages as one GitHub Release.
 
 Useful verification commands:
@@ -174,9 +189,25 @@ packages, with names varying by distribution).
   while click transitions and all keyboard/scroll/clipboard commands remain ordered.
 - Every outbound RFB message shares one message-level socket lock, preventing
   framebuffer requests and concurrent input/clipboard writes from interleaving bytes.
-- High-resolution wheel/trackpad deltas accumulate without being lost; releasing
-  a drag outside the remote image still sends a guaranteed mouse-up event.
+- High-resolution wheel/trackpad deltas accumulate without being lost (not while
+  View only is on); releasing a drag outside the remote image sends a mouse-up event.
+  Scrolling during a drag keeps the held buttons pressed, and a desktop resize
+  keeps their state, so the release still reaches the Mac.
 - Fullscreen control is available directly in the remote-display toolbar.
+- Keys, buttons and modifiers this client holds down on the Mac are released when the
+  window or display loses focus (an unfocused window sends no mouse input at all),
+  when View only is enabled and on Disconnect. Only input that was really
+  transmitted is released; in View only mode nothing is sent at all. Disconnect on
+  an established session is queued behind pending input and the session closes the
+  socket only after the writer handed those releases over, even if the display
+  stops delivering pictures meanwhile. This holds while the connection still
+  accepts data: a stalled or already broken connection is closed after at most
+  10 seconds, and releases that could not be written by then are lost. A shortcut
+  letter is released even if its modifier was let go first.
+- Disconnect during "Connecting" cancels the attempt and closes its connection
+  instead of continuing the login (a running name lookup or a single TCP connect
+  attempt finishes in the background, but nothing is sent afterwards). A picture
+  without a live session is labelled as the last frame of an ended session.
 - Navigation/function keys and Unicode text input.
 - A dedicated Send Keys menu transmits locally intercepted macOS chords for Lock,
   Spotlight, app switching and Force Quit with ordered modifier release.
