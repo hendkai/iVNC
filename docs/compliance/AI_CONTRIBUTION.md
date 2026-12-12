@@ -19,7 +19,8 @@ states what is known; it is not legal advice or a declaration of conformity.
 | Claude Sonnet 5.5 (`claude-sonnet-5-5`, Anthropic) in a coding-agent session | Release preparation for 0.1.1 | `src/app.rs`, `src/rfb/session.rs`, `Cargo.toml`/`Cargo.lock`, `THIRD_PARTY_NOTICES.md`, documentation | Analysis, implementation and test drafts | The 0.1.1 release-candidate commits and their regression tests |
 | Claude Sonnet 5.5 (same model, correction round 1) | Fixing the four blocking findings of the independent review of the first candidate, plus related findings | `src/app.rs`, `src/rfb/session.rs`, test server `src/rfb/testkit.rs`, `CHANGELOG.md`, documentation, one CI step | Implementation and test drafts | The follow-up commit on the same branch |
 | Claude Sonnet 5.5 (same model, correction round 2) | Fixing the blocking findings of the second independent review: disconnect ordering, mouse-button state, login-method binding, test isolation | `src/app.rs`, `src/rfb/session.rs`, test server `src/rfb/testkit.rs`, `CHANGELOG.md`, documentation | Implementation and test drafts | A second follow-up commit on the same branch |
-| GPT-6.3 Astra (OpenAI route `openai-codex`) | Two independent static reviews (read-only, no code executed): the first candidate and the first correction | Whole 0.1.1 diff | Review | Review reports kept outside this repository; both ended in NO-GO; the second correction has not been reviewed yet |
+| Claude Sonnet 5.5 (same model, final round) | Documentation limited to the tested guarantees and a fix for re-enabling automatic reconnect inside one session | `src/app.rs` (small), `README.md`, `CHANGELOG.md`, this record | Implementation, test and text drafts | The release commit of this repository |
+| GPT-6.3 Astra (OpenAI route `openai-codex`) | Independent static reviews (read-only, no code executed): the first candidate, the first correction and the second correction | Whole 0.1.1 diff | Review | Review reports kept outside this repository; the first two ended in NO-GO, the third in a conditional GO for the code (subject to CI and audit); the final documentation and fix round is reviewed separately |
 | Earlier iVNC code (0.1.0) | Not recorded in this repository | Whole code base | Unknown | None; the 0.1.0 provenance is an open item |
 
 No exact AI/human authorship share is claimed. Prompts and session logs are not
@@ -35,9 +36,11 @@ part of this repository.
   synthetic data (no real Mac, credentials or screen content).
 - Not yet done: independent review of the corrected candidate, human code review
   of the diff, and testing against a real Mac (see `RELEASE_CHECKLIST.md`, still open).
-- The first candidate and the first correction were each found not releasable by
-  the independent review (blocking findings, addressed in correction rounds 1 and 2);
-  this record does not claim that the latest candidate has been accepted.
+- Earlier candidates were found not releasable by the independent review (blocking
+  findings, addressed in correction rounds 1 and 2). A later static review
+  recommended GO for the code under reservation of the four-target CI and the strict
+  audit. That is an automated review, not a human code review; this record claims
+  neither human approval nor real-Mac interoperability.
 
 ## AI in the shipped product
 

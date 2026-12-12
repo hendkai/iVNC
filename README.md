@@ -34,6 +34,11 @@ has no username field and uses only the separately configured VNC password.
 That legacy method uses at most the first eight password bytes; the UI warns when
 the entered value exceeds the protocol limit. Passwords can be revealed temporarily
 for verification, and Enter submits the completed connection form.
+The selected mode decides what iVNC answers: in Mac-account mode only account
+authentication is accepted (a server that asks for anything else is refused before
+any answer is sent); in VNC-password mode a server that offers no authentication at
+all is still accepted, as in v0.1.0, so this mode does not guarantee that a password
+was checked (the connected status names the method that was actually used).
 Apple ARD account fields are limited to 63 UTF-8 bytes each. iVNC validates this
 before connecting and rejects an overlong username or password instead of silently
 truncating credentials and causing a misleading authentication failure.
@@ -59,16 +64,21 @@ when the terminal error is delivered in a later UI update.
 Automatic reconnect resumes only the session the Mac confirmed, with exactly its
 host, port, login mode, user name and password; if any of these is edited while
 the countdown runs, the retry is cancelled and a new explicit Connect is required,
-so credentials are never sent to a different target. An attempt that is already
-underway when the form is edited is cancelled at the next UI update; it only ever
-targeted the previously confirmed Mac. The login method the Mac confirmed is part
+so credentials are never sent to a different target. When the countdown ends in the
+same UI frame in which the form is edited or the retry is cancelled, the countdown is
+processed first: the attempt starts against the previously confirmed Mac and is
+cancelled at the next UI update. It never targets the newly entered settings, but
+the Mac may already have received that one login attempt. The login method the Mac confirmed is part
 of that session: if the Mac now offers a different one, the attempt ends before
 any credential-derived answer is sent. Rejected logins, refusals by the Mac,
 protocol mismatches and protocol violations are not retried automatically; only
 transport failures (lost or refused connection, timeout, name not resolving yet) are.
 The user can reconnect immediately or cancel the pending attempt ("Cancel
 automatic retry" ends only the current retry chain and keeps the saved setting);
-unticking automatic reconnect also cancels an already scheduled countdown.
+unticking automatic reconnect also cancels an already scheduled countdown. Without a
+pending countdown, unticking and ticking the option again in the same connected
+session simply switches it back on; a retry chain that was cancelled, rejected or
+ended while the option was off is not revived by ticking the option again.
 TCP keepalive detects silently broken Wi-Fi/VPN paths so they can enter the same
 reconnect flow instead of remaining indefinitely half-open.
 Use either mode only on a trusted LAN or through a VPN/SSH tunnel because the
@@ -195,15 +205,20 @@ packages, with names varying by distribution).
   keeps their state, so the release still reaches the Mac.
 - Fullscreen control is available directly in the remote-display toolbar.
 - Keys, buttons and modifiers this client holds down on the Mac are released when the
-  window or display loses focus (an unfocused window sends no mouse input at all),
-  when View only is enabled and on Disconnect. Only input that was really
-  transmitted is released; in View only mode nothing is sent at all. Disconnect on
-  an established session is queued behind pending input and the session closes the
-  socket only after the writer handed those releases over, even if the display
-  stops delivering pictures meanwhile. This holds while the connection still
-  accepts data: a stalled or already broken connection is closed after at most
-  10 seconds, and releases that could not be written by then are lost. A shortcut
-  letter is released even if its modifier was let go first.
+  window or display loses focus, when View only is enabled and on Disconnect. Only
+  input that was really transmitted is released; in View only mode nothing is sent
+  at all. Focus policy: keyboard input is sent only while the display has keyboard
+  focus and the window is active. An unfocused window sends no mouse button
+  presses (a held button is released once); pointer movement and scrolling over the
+  display are still forwarded, as before. A shortcut letter is released even if its
+  modifier was let go first.
+- Disconnect on an established session is queued behind pending input. The session
+  does not close the socket on its own while that disconnect is draining, even if
+  the Mac keeps sending pictures; after its read loop has ended it waits up to
+  10 seconds for the writer, and every single write has a 10 second timeout. This is
+  not an overall time limit: with a slowly draining backlog the teardown can take
+  longer, and on a stalled or already broken connection releases that could not be
+  written are lost (the Mac then ends them when it notices the dead connection).
 - Disconnect during "Connecting" cancels the attempt and closes its connection
   instead of continuing the login (a running name lookup or a single TCP connect
   attempt finishes in the background, but nothing is sent afterwards). A picture

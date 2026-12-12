@@ -287,10 +287,14 @@ impl IVncApp {
     }
 
     fn schedule_reconnect(&mut self, ctx: &egui::Context) {
-        if !self.auto_reconnect
-            || !self.auto_retry_armed
-            || self.confirmed_session.is_none()
-            || self.reconnect_at.is_some()
+        if !self.auto_reconnect {
+            // The session ended while the option was off: that retry chain ends
+            // here and is not revived by switching the option on later.
+            self.auto_retry_armed = false;
+            self.confirmed_session = None;
+            return;
+        }
+        if !self.auto_retry_armed || self.confirmed_session.is_none() || self.reconnect_at.is_some()
         {
             return;
         }
@@ -303,7 +307,10 @@ impl IVncApp {
 
     fn set_auto_reconnect(&mut self, enabled: bool) {
         self.auto_reconnect = enabled;
-        if !enabled {
+        // Unticking ends a pending countdown (and its chain). Without a pending
+        // countdown only the preference changes: the confirmed session stays, so
+        // ticking the option again in the same session works as shown.
+        if !enabled && self.reconnect_at.is_some() {
             self.cancel_retry();
         }
     }
@@ -3771,6 +3778,100 @@ mod tests {
         assert_ne!(
             DisplayState::Starting.label(),
             DisplayState::NoSession.label()
+        );
+    }
+
+    // ---- Final round: re-enabling automatic reconnect inside the same session ----
+
+    #[test]
+    fn re_enabling_automatic_reconnect_in_the_same_session_works_as_shown() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        establish(&mut app, &ctx);
+        // No countdown is pending: only the preference is toggled, twice.
+        app.set_auto_reconnect(false);
+        app.set_auto_reconnect(true);
+        assert!(app.auto_reconnect);
+        lose_established_session(&mut app, &ctx, "the Mac closed the connection");
+        assert_eq!(app.status, ConnectionStatus::Retrying);
+        assert!(app.reconnect_at.is_some(), "the shown option had no effect");
+    }
+
+    #[test]
+    fn a_loss_while_the_option_is_off_ends_the_chain_and_re_enabling_does_not_revive_it() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        establish(&mut app, &ctx);
+        app.set_auto_reconnect(false);
+        lose_established_session(&mut app, &ctx, "the Mac closed the connection");
+        assert!(app.reconnect_at.is_none());
+
+        app.set_auto_reconnect(true);
+        // A later failure of something else must not start a retry for that old session.
+        app.handle_server_event(
+            &ctx,
+            ServerEvent::Error("cannot connect to mac.local:5900 within 8 seconds".into()),
+        );
+        assert!(app.reconnect_at.is_none(), "a stale chain was revived");
+        assert!(!app.auto_retry_armed && app.confirmed_session.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_countdown_is_not_revived_by_re_enabling_the_option() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        establish(&mut app, &ctx);
+        lose_established_session(&mut app, &ctx, "the Mac closed the connection");
+        assert!(app.reconnect_at.is_some());
+        app.set_auto_reconnect(false);
+        assert!(app.reconnect_at.is_none());
+
+        app.set_auto_reconnect(true);
+        app.handle_server_event(
+            &ctx,
+            ServerEvent::Error("cannot connect to mac.local:5900 within 8 seconds".into()),
+        );
+        assert!(app.reconnect_at.is_none(), "a cancelled chain was revived");
+        assert!(!app.auto_retry_armed && app.confirmed_session.is_none());
+    }
+
+    #[test]
+    fn a_rejected_chain_is_not_revived_by_toggling_the_option() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        establish(&mut app, &ctx);
+        app.handle_server_event(&ctx, ServerEvent::Disconnected);
+        app.handle_server_event(
+            &ctx,
+            ServerEvent::Error("login method changed (confirmed: A, now offered: B)".into()),
+        );
+        assert!(app.reconnect_at.is_none() && !app.auto_retry_armed);
+        app.set_auto_reconnect(false);
+        app.set_auto_reconnect(true);
+        app.handle_server_event(
+            &ctx,
+            ServerEvent::Error("cannot connect to mac.local:5900 within 8 seconds".into()),
+        );
+        assert!(app.reconnect_at.is_none());
+    }
+
+    #[test]
+    fn re_enabling_still_requires_the_unchanged_confirmed_session() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        establish(&mut app, &ctx);
+        app.set_auto_reconnect(false);
+        app.set_auto_reconnect(true);
+        lose_established_session(&mut app, &ctx, "the Mac closed the connection");
+        assert!(app.reconnect_at.is_some());
+        // The binding to the confirmed session is unchanged by the toggle.
+        app.port = app.port.wrapping_add(1);
+        app.poll_network(&ctx);
+        assert!(app.reconnect_at.is_none());
+        assert!(
+            app.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("settings changed"))
         );
     }
 }

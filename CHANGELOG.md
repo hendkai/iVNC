@@ -12,8 +12,9 @@ logo, supported platforms or the remote-access permissions iVNC requests.
   on the Mac are released before the connection closes. The session's reader no
   longer closes the socket on its own while a requested disconnect is draining: a
   picture update arriving after the UI dropped its event receiver used to make it
-  do exactly that. The drain is bounded (10 s, the socket write timeout); releases
-  that cannot be written by then, or on an already broken connection, are lost.
+  do exactly that. After its read loop has ended the reader waits up to 10 s for the
+  writer, and each write has a 10 s socket timeout; this is no overall time limit, and
+  releases that cannot be written, e.g. on a stalled or broken connection, are lost.
   Earlier 0.1.1 candidates could drop the releases under a backlog.
 - **Cancel while connecting:** Disconnect during "Connecting" aborts the attempt and
   closes its connection; nothing more is sent afterwards. Previously the attempt
@@ -23,8 +24,9 @@ logo, supported platforms or the remote-access permissions iVNC requests.
 - **Mouse buttons stay consistent:** a desktop resize no longer forgets a held button
   (it is released later at the clamped position), scrolling during a drag keeps the
   held buttons pressed instead of releasing them, an unfocused window sends no
-  mouse input and releases a held button once, and in View only mode no scroll is
-  collected or carried over.
+  button presses and releases a held button once (pointer movement and scrolling
+  over the display are still forwarded, as before), and in View only mode no scroll
+  is collected or carried over.
 - **View only sends nothing:** the client now remembers only input it really sent.
   In View only mode no key, button, scroll or clipboard message and no release is
   sent; switching to View only releases exactly what was transmitted, once.
@@ -46,7 +48,10 @@ logo, supported platforms or the remote-access permissions iVNC requests.
   longer repeats rejected logins, refusals by the Mac, protocol mismatches or
   an explicit refusal whose reason text was unreadable, and it does not start
   after a manual Disconnect. "Cancel automatic retry" ends the current retry chain
-  without changing the saved preference.
+  without changing the saved preference. Unticking the option while no countdown is
+  pending, and ticking it again in the same session, switches it back on (it used to
+  lose the confirmed session); cancelled, rejected or option-off chains are not
+  revived by ticking the option again.
 - **Clear state and errors:** a lost session forgets input it can no longer release;
   the last picture of an ended session is labelled "NOT LIVE" and a session that has
   not delivered a picture yet "NO PICTURE YET"; a closed
@@ -62,10 +67,11 @@ logo, supported platforms or the remote-access permissions iVNC requests.
 - **Retry classification:** decoder and protocol violations (unrequested encoding,
   unknown message, ZRLE/Hextile errors, out-of-bounds rectangles) are no longer
   retried automatically.
-- **Test isolation:** unit tests can only start sessions against loopback ports
-  owned by their own scripted test server; any other target (a name, a LAN address,
-  another local port) aborts the test before a socket is opened. Absence checks use
-  an ordered marker instead of sleeping.
+- **Test isolation:** unit tests start sessions only against a loopback IP literal on
+  a port number registered by their own scripted test server; a name, a LAN address
+  or an unregistered port aborts the test before a socket is opened. The registry
+  holds port numbers per test thread and is not released when a server ends. Absence
+  checks use an ordered marker instead of sleeping.
 
 ### Security and dependencies
 
@@ -104,6 +110,14 @@ logo, supported platforms or the remote-access permissions iVNC requests.
   connect that is already in progress; the attempt ends quietly afterwards.
 - The "login method changed" check compares the method class (none, VNC password,
   Mac account); it does not prove the identity of the server.
+- In VNC-password mode a server that offers no authentication is still accepted
+  (as in v0.1.0); the connected status shows the method actually used.
+- When the retry countdown ends in the same UI frame in which the form is edited or
+  the retry is cancelled, the countdown wins: the attempt starts against the
+  previously confirmed Mac (one login attempt may reach it) and is cancelled at the
+  next UI update.
+- Retry classification is based on error texts and is best effort.
+- Disconnect has no overall time limit (see above).
 - Egui glue (hover, focus, widgets) is covered by synthetic input-frame tests, not
   by a running window.
 - The GitHub release job does not wait for the separate security workflow; the
