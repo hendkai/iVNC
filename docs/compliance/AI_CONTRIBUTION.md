@@ -3,14 +3,21 @@
 | Field | Value |
 |---|---|
 | Product / repository | iVNC, https://github.com/hendkai/iVNC |
-| Version covered | 0.1.1 (release candidate; not yet published) |
-| Record date | 2026-12-12 |
+| Version covered | 0.1.1 for Windows x64 |
+| Record date | 2026-12-27 |
 | Responsible role | Maintainer / licensor (Hendrik, `@hendkai`) |
-| Status | Draft. Independent review and human release approval are pending and not claimed here. |
+| Status | The maintainer approved the Windows x64 release. Independent human code review and live Mac interoperability testing remain unverified. |
 | Next reassessment | 2027-06-12, or earlier on any trigger listed below |
 
 AI-assisted tools were used during development of this software. This record
 states what is known; it is not legal advice or a declaration of conformity.
+
+## Release preparation on 2026-12-27
+
+OpenAI Codex compared the local development tree with the public branch,
+reviewed test results and prepared the Windows-only release workflow and
+documentation. Application code and dependency versions are unchanged
+from `45c281f`. The review notes below refer to the development candidates.
 
 ## AI contribution to development
 

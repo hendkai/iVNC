@@ -124,9 +124,10 @@ Regenerate `THIRD_PARTY_NOTICES.md` after dependency changes with
 `./scripts/generate-third-party-notices.ps1`; CI rejects a stale notice file.
 
 CI runs formatting, tests and warning-free Clippy on Windows, Linux, Apple
-Silicon macOS and Intel macOS. Pushing an intentional version tag such as
-`v0.1.1` additionally verifies that it matches `Cargo.toml`, generates SHA-256
-checksums and publishes all four packages as one GitHub Release.
+Silicon macOS and Intel macOS. Version `v0.1.1` is a Windows x64 release. Its executable, ZIP and SHA-256
+checksums come from the verified Windows build on `main`. The release tag
+is excluded from automatic multi-platform publishing. Other version tags
+still use the four-package workflow with version and checksum checks.
 
 Useful verification commands:
 

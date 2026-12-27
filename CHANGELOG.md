@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (release candidate)
+## 0.1.1 (Windows x64, 2026-12-27)
 
 Reliability and security-maintenance release. No change to the license, name,
 logo, supported platforms or the remote-access permissions iVNC requests.

@@ -2,6 +2,9 @@ name: cross-platform release
 
 on:
   push:
+    branches: ['**']
+    # v0.1.1 uses the Windows package from main. Do not publish Unix packages.
+    tags-ignore: ['v0.1.1']
   pull_request:
 
 permissions:
